@@ -1,54 +1,28 @@
+// หน้าที่ไฟล์: หน้าคลังไอเท็มที่ซื้อมา ใช้ให้อาหารและอัปเดตค่าสัตว์เลี้ยง
 import React, { useCallback, useState } from 'react';
 import { Image, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useFonts, Jua_400Regular } from '@expo-google-fonts/jua';
 import { useFocusEffect } from '@react-navigation/native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import Gold from '../assets/Gold.png';
-import Water from '../assets/water.png';
-import Snack1 from '../assets/snack1.png';
-import Bread from '../assets/Bread.png';
-import Pizza from '../assets/pizza.png';
-import Chicken from '../assets/Chicken.png';
-import Buffet from '../assets/Buffet.png';
-import Milk from '../assets/Milk.png';
-import Bone from '../assets/Bone.png';
-import Steak from '../assets/Steak.png';
+import {
+  ITEM_CATALOG,
+  ITEM_COUNT,
+  applyItemEffects,
+  describeEffect,
+  getItem,
+  normalizeOwnedItems,
+  toSafeInt,
+} from '../utils/items';
+import { bumpQuestMetric } from '../utils/quests';
+import { recordStats } from '../utils/stats';
+import { DEFAULT_STATE, readState, writeState } from '../utils/storage';
 
-const PET_STORAGE_KEY = 'pet_storage_v1';
-// Catalog slots and prices share the same index as shop items.
-const ITEM_SLOT_COUNT = 9;
-const ITEM_PRICES = [5, 5, 5, 10, 15, 20, 20, 20, 30];
-const ENERGY_GAIN_PER_COIN = 2;
-const INITIAL_PET_STATS = { hunger: 100, happiness: 10, sleep: 100 };
-const CATALOG_ITEMS = [
-  { name: 'Water', image: Water },
-  { name: 'Snack 1', image: Snack1 },
-  { name: 'Bread', image: Bread },
-  { name: 'Milk', image: Milk },
-  { name: 'Bone', image: Bone },
-  { name: 'Steak', image: Steak },
-  { name: 'Buffet', image: Buffet },
-  { name: 'Chicken', image: Chicken },
-  { name: 'Pizza', image: Pizza },
-];
-
-// Normalize numeric values loaded from storage.
-const toSafeInt = (value, fallback = 0) => {
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric)) return fallback;
-  return Math.max(0, Math.floor(numeric));
-};
-
-const clampPercent = (value) => Math.max(0, Math.min(100, value));
-
-const normalizeOwnedItems = (owned) =>
-  Array.from({ length: ITEM_SLOT_COUNT }, (_, idx) => {
-    const count = Number(owned?.[idx] ?? 0);
-    return Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
-  });
+const ITEM_SLOT_COUNT = ITEM_COUNT;
+const INITIAL_PET_STATS = DEFAULT_STATE.petStats;
+const CATALOG_ITEMS = ITEM_CATALOG.map((i) => ({ name: i.name, image: i.image }));
 
 export default function CatalogScreen({ navigation, route }) {
-  // ===== Screen state =====
+  // ===== สถานะของหน้าจอ =====
   const catalogFrom = route.params?.from === 'Home' ? 'Home' : 'Shop';
   const backLabel = catalogFrom === 'Home' ? 'Back Home' : 'Back Shop';
   const [fontsLoaded] = useFonts({ Jua_400Regular });
@@ -56,16 +30,15 @@ export default function CatalogScreen({ navigation, route }) {
   const [ownedItems, setOwnedItems] = useState(Array(ITEM_SLOT_COUNT).fill(0));
   const [selectedFeedIndex, setSelectedFeedIndex] = useState(null);
 
-  // Load latest coin/inventory whenever catalog is focused.
+  // โหลดเหรียญและของล่าสุดทุกครั้งที่หน้าแคตตาล็อกถูกโฟกัส
   useFocusEffect(
     useCallback(() => {
       let isActive = true;
 
       const loadCatalogState = async () => {
         try {
-          const raw = await AsyncStorage.getItem(PET_STORAGE_KEY);
-          if (!raw || !isActive) return;
-          const saved = JSON.parse(raw);
+          const saved = await readState();
+          if (!isActive) return;
           setCoinBalance(toSafeInt(saved?.coinBalance));
           setOwnedItems(normalizeOwnedItems(saved?.ownedItems));
         } catch {
@@ -83,16 +56,17 @@ export default function CatalogScreen({ navigation, route }) {
     }, [])
   );
 
-  // Build purchased-item list for rendering inventory cards.
+  // สร้างรายการไอเท็มที่ซื้อแล้วสำหรับแสดงในการ์ดคลังของ
   const purchasedItems = ownedItems
     .map((count, index) => ({ count, index }))
     .filter((entry) => entry.count > 0);
-  const selectedPrice = selectedFeedIndex === null ? 0 : ITEM_PRICES[selectedFeedIndex] ?? 0;
-  const selectedEnergyGain = selectedPrice * ENERGY_GAIN_PER_COIN;
+  const selectedItem = selectedFeedIndex === null ? null : getItem(selectedFeedIndex);
+  const selectedEffects = selectedItem?.effects ?? null;
+  const selectedEffectLabel = selectedEffects ? describeEffect(selectedEffects) : '';
 
-  // Consume one selected item and increase pet energy (hunger stat).
+  // ใช้ไอเท็มที่เลือก 1 ชิ้น แล้วนำผลไปอัปเดตค่าสัตว์เลี้ยง
   const onFeedPress = async () => {
-    if (selectedFeedIndex === null) return;
+    if (selectedFeedIndex === null || !selectedEffects) return;
     const selectedCount = ownedItems[selectedFeedIndex] ?? 0;
     if (selectedCount <= 0) {
       setSelectedFeedIndex(null);
@@ -100,8 +74,7 @@ export default function CatalogScreen({ navigation, route }) {
     }
 
     try {
-      const raw = await AsyncStorage.getItem(PET_STORAGE_KEY);
-      const base = raw ? JSON.parse(raw) : {};
+      const base = await readState();
       const normalizedOwned = normalizeOwnedItems(base?.ownedItems);
       if ((normalizedOwned[selectedFeedIndex] ?? 0) <= 0) {
         setOwnedItems(normalizedOwned);
@@ -111,33 +84,26 @@ export default function CatalogScreen({ navigation, route }) {
 
       normalizedOwned[selectedFeedIndex] -= 1;
       const currentPetStats = base?.petStats ?? INITIAL_PET_STATS;
-      const currentHunger = Number(currentPetStats?.hunger);
-      const safeHunger = Number.isFinite(currentHunger) ? clampPercent(currentHunger) : 100;
-      const nextHunger = Math.min(100, safeHunger + selectedEnergyGain);
+      const nextStats = applyItemEffects(currentPetStats, selectedEffects);
 
-      await AsyncStorage.setItem(
-        PET_STORAGE_KEY,
-        JSON.stringify({
-          ...base,
-          ownedItems: normalizedOwned,
-          petStats: {
-            hunger: nextHunger,
-            happiness: toSafeInt(currentPetStats?.happiness, INITIAL_PET_STATS.happiness),
-            sleep: toSafeInt(currentPetStats?.sleep, INITIAL_PET_STATS.sleep),
-          },
-        })
-      );
+      await writeState({
+        ownedItems: normalizedOwned,
+        petStats: nextStats,
+      });
 
       setOwnedItems(normalizedOwned);
       if (normalizedOwned[selectedFeedIndex] <= 0) {
         setSelectedFeedIndex(null);
       }
+
+      recordStats({ feeds: 1 });
+      bumpQuestMetric('feeds', 1);
     } catch {
-      // Keep UI usable if storage write fails.
+      // ให้ UI ใช้งานต่อได้ แม้บันทึกข้อมูลไม่สำเร็จ
     }
   };
 
-  // Avoid rendering content until custom font is loaded.
+  // ยังไม่แสดงผลจนกว่าจะโหลดฟอนต์เสร็จ
   if (!fontsLoaded) return null;
 
   return (
@@ -183,7 +149,7 @@ export default function CatalogScreen({ navigation, route }) {
       {selectedFeedIndex !== null ? (
         <View style={styles.feedWrap}>
           <Pressable style={styles.feedButton} onPress={onFeedPress}>
-            <Text style={styles.feedButtonText}>Feed +{selectedEnergyGain} EN</Text>
+            <Text style={styles.feedButtonText}>Feed {selectedEffectLabel}</Text>
           </Pressable>
         </View>
       ) : null}

@@ -1,41 +1,53 @@
+// หน้าที่ไฟล์: หน้าหลักของเกมโฟกัส จัดการเวลาโฟกัส ค่าสัตว์เลี้ยง และปุ่มนำทางหลัก
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, AppState, Image, Modal, Pressable, StyleSheet, Switch, Text, View, Vibration, useWindowDimensions } from 'react-native';
 import Slider from '@react-native-community/slider';
 import { useFonts, Jua_400Regular } from '@expo-google-fonts/jua';
 import { useFocusEffect, useIsFocused } from '@react-navigation/native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
+import { bumpQuestMetric } from '../utils/quests';
+import { getFocusStreak, recordStats } from '../utils/stats';
+import { cancelHungerReminder, scheduleHungerReminder } from '../utils/notifications';
+import { DEFAULT_STATE, readState, writeState } from '../utils/storage';
+import { clampPercent } from '../utils/merge';
 import Petbase from '../assets/Petbase.png';
 import Star from '../assets/Star.png';
 import WhiteDogNormal from '../assets/WhiteDog1.gif';
 import WhiteDogHappy from '../assets/WhiteDog2.gif';
 import WhiteDogSad from '../assets/WhiteDog3.gif';
 import WhiteDogHungry from '../assets/WhiteDog5.gif';
+import WhiteDogVeryHappy from '../assets/WhiteDogVeryHappy.png';
+import WhiteDogSleepy from '../assets/WhiteDogSleepy.png';
+import WhiteDogExhausted from '../assets/WhiteDogExhausted.png';
+import WhiteDogStressed from '../assets/WhiteDogStressed.png';
+import WhiteDogStarving from '../assets/WhiteDogStarving.png';
 import Gold from '../assets/Gold.png';
 import Shop from '../assets/Shop.png';
 import Catalog from '../assets/Catalog.png';
 import Happy from '../assets/Happy.png';
-import Pizza from '../assets/pizza.png';
+import Pizza from '../assets/pizza.webp';
 import Sleep from '../assets/Sleep.png';
 
 
-// ===== Gameplay tuning constants =====
-const HAPPINESS_GAIN_PER_SECOND = 100 / (60 * 60);
+// ===== ค่าปรับสมดุลการเล่น =====
+const HAPPINESS_GAIN_PER_SECOND = 2 / 60;
 const HAPPINESS_GAIN_WHEN_STARVING_MULTIPLIER = 0.5;
 const HAPPINESS_PENALTY_WHEN_LEAVING_APP = 12;
+const HAPPINESS_PENALTY_WHEN_BREAKING_DEEP_FOCUS = 25;
+const DEEP_FOCUS_BREAK_COOLDOWN_SECONDS = 60;
 const SLEEP_LOSS_PER_SECOND = 100 / (60 * 60);
 const SLEEP_RECOVERY_PER_SECOND = 100 / (60 * 90);
 const COINS_PER_SECOND = 40 / (60 * 60);
 const HUNGER_DRAIN_PER_TICK = 1;
 const HUNGER_TICK_SECONDS = 30;
-const INITIAL_PET_STATS = { hunger: 100, happiness: 10, sleep: 100 };
-const PET_STORAGE_KEY = 'pet_storage_v1';
+const INITIAL_PET_STATS = DEFAULT_STATE.petStats;
+const DEEP_FOCUS_KEEP_AWAKE_TAG = 'myapp-deep-focus';
+const RESPONSIVE_BASE_WIDTH = 1920;
+const RESPONSIVE_BASE_HEIGHT = 1080;
+const SIMULATOR_REFERENCE_WIDTH = 430;
+const SIMULATOR_REFERENCE_HEIGHT = 932;
 
-// Clamp any stat to 0..100 for safe UI and storage values.
-const clampPercent = (value) => {
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric)) return 0;
-  return Math.max(0, Math.min(100, numeric));
-};
+// จำกัดค่าสเตตัสให้อยู่ในช่วง 0..100 เพื่อความปลอดภัยของ UI และข้อมูลที่บันทึก
 const normalizeStat = (value, fallback) => {
   const numeric = Number(value);
   if (!Number.isFinite(numeric)) return fallback;
@@ -46,7 +58,7 @@ const normalizePetStats = (stats) => ({
   happiness: normalizeStat(stats?.happiness, INITIAL_PET_STATS.happiness),
   sleep: normalizeStat(stats?.sleep, INITIAL_PET_STATS.sleep),
 });
-// Format utilities used by the focus timer.
+// ฟังก์ชันจัดรูปแบบที่ใช้กับตัวจับเวลาโฟกัส
 const formatTwoDigits = (value) => String(value).padStart(2, '0');
 const formatDuration = (seconds) => {
   const minutes = Math.floor(seconds / 60);
@@ -58,17 +70,17 @@ const getEnergyColor = (percent) => {
   if (percent > 30) return '#E8DB00';
   return '#E53131';
 };
-// Decide dog mood from current stats.
+// ตัดสินอารมณ์ของน้องหมาจากค่าสเตตัสปัจจุบัน
 const getDogMood = ({ hunger, happiness, sleep }) => {
-  // Critical states first
+  // ตรวจสถานะวิกฤตก่อน
   if (hunger <= 10) return 'starving';
   if (sleep <= 10) return 'exhausted';
 
-  // Positive states
+  // ตรวจสถานะเชิงบวก
   if (hunger >= 70 && happiness >= 75 && sleep >= 65) return 'veryHappy';
   if (hunger >= 45 && happiness >= 65 && sleep >= 40) return 'happy';
 
-  // Negative states from mixed low stats
+  // ตรวจสถานะเชิงลบจากหลายค่าสเตตัสที่ต่ำพร้อมกัน
   const lowStatCount = [hunger, happiness, sleep].filter((value) => value <= 30).length;
   if (lowStatCount >= 2) return 'stressed';
   if (happiness <= 25) return 'sad';
@@ -77,46 +89,32 @@ const getDogMood = ({ hunger, happiness, sleep }) => {
 
   return 'normal';
 };
-// Build result message shown when focus session completes.
-const buildFocusSummary = (sessionSeconds) => {
-  const earnedCoins = Math.floor(sessionSeconds * COINS_PER_SECOND);
-  const happinessGain = sessionSeconds * HAPPINESS_GAIN_PER_SECOND;
-  const sleepLoss = sessionSeconds * SLEEP_LOSS_PER_SECOND;
-  const hungerLoss = Math.floor(sessionSeconds / HUNGER_TICK_SECONDS) * HUNGER_DRAIN_PER_TICK;
-
-  return `Focus time: ${formatDuration(sessionSeconds)}\n\nRewards:\n+ ${earnedCoins} coins\n+ ${happinessGain.toFixed(1)} happiness\n\nStats used:\n- ${sleepLoss.toFixed(1)} sleep\n- ${hungerLoss} energy`;
+// ภาพประจำแต่ละอารมณ์ ให้ตรงกับสถานะที่ getDogMood() คืนค่าได้ครบทุกแบบ
+const DOG_MOOD_IMAGES = {
+  veryHappy: WhiteDogVeryHappy,
+  happy: WhiteDogHappy,
+  normal: WhiteDogNormal,
+  sad: WhiteDogSad,
+  sleepy: WhiteDogSleepy,
+  exhausted: WhiteDogExhausted,
+  stressed: WhiteDogStressed,
+  hungry: WhiteDogHungry,
+  starving: WhiteDogStarving,
 };
+// อ่านข้อมูลสัตว์เลี้ยงที่บันทึกไว้จาก local storage
+const loadPetStorage = async () => readState();
 
-// Read persisted pet data from local storage.
-const loadPetStorage = async () => {
-  try {
-    const raw = await AsyncStorage.getItem(PET_STORAGE_KEY);
-    if (!raw) return null;
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
-};
-
-// Merge and persist current screen state into storage.
+// รวมและบันทึกสถานะหน้าจอปัจจุบันลง storage
 const savePetStorage = async (data) => {
   try {
-    const raw = await AsyncStorage.getItem(PET_STORAGE_KEY);
-    const base = raw ? JSON.parse(raw) : {};
-    await AsyncStorage.setItem(
-      PET_STORAGE_KEY,
-      JSON.stringify({
-        ...base,
-        ...data,
-      })
-    );
+    await writeState(data);
   } catch {
-    // Ignore write failures to keep the app running.
+    // เมื่อล้มเหลวให้ข้ามไป เพื่อให้แอปยังทำงานต่อได้
   }
 };
 
 export default function HomeScreen({ navigation }) {
-  // ===== Screen state =====
+  // ===== สถานะของหน้าจอ =====
   const [fontsLoaded] = useFonts({ Jua_400Regular });
   const [minutes, setMinutes] = useState(1);
   const [deepFocus, setDeepFocus] = useState(false);
@@ -124,26 +122,31 @@ export default function HomeScreen({ navigation }) {
   const [remainingSeconds, setRemainingSeconds] = useState(0);
   const [wasFinished, setWasFinished] = useState(false);
   const [petStats, setPetStats] = useState(INITIAL_PET_STATS);
-  const { height: screenHeight } = useWindowDimensions();
+  const { width: screenWidth, height: screenHeight } = useWindowDimensions();
   const [focusSeconds, setFocusSeconds] = useState(0);
   const [coinBalance, setCoinBalance] = useState(0);
+  const [vibrationEnabled, setVibrationEnabled] = useState(true);
   const [sessionFocusSeconds, setSessionFocusSeconds] = useState(0);
+  const [deepFocusCooldownUntil, setDeepFocusCooldownUntil] = useState(0);
+  const [cooldownLeftSeconds, setCooldownLeftSeconds] = useState(0);
   const [showSummary, setShowSummary] = useState(false);
   const [summaryData, setSummaryData] = useState({ coins: 0, happiness: 0, duration: '00:00' });
+  const [streak, setStreak] = useState(0);
   const isHomeFocused = useIsFocused();
   const hasHandledStarvingRef = useRef(false);
   const hasHydratedStorageRef = useRef(false);
   const coinFractionRef = useRef(0);
   const isRunningRef = useRef(false);
+  const deepFocusRef = useRef(false);
   const appStateRef = useRef(AppState.currentState);
-  // ===== Lifecycle and side effects =====
-  // Load persisted pet data once on mount.
+  // ===== วงจรชีวิตและ side effects =====
+  // โหลดข้อมูลที่เคยบันทึกไว้ครั้งเดียวตอน mount
   useEffect(() => {
     let isMounted = true;
 
     const hydrate = async () => {
       const saved = await loadPetStorage();
-      if (!isMounted || !saved) {
+      if (!isMounted) {
         hasHydratedStorageRef.current = true;
         return;
       }
@@ -165,6 +168,7 @@ export default function HomeScreen({ navigation }) {
       if (saved.petStats) {
         setPetStats(normalizePetStats(saved.petStats));
       }
+      setVibrationEnabled(saved.settings?.vibrationEnabled ?? true);
 
       hasHydratedStorageRef.current = true;
     };
@@ -176,13 +180,13 @@ export default function HomeScreen({ navigation }) {
     };
   }, []);
 
-  // Refresh stats/coin when returning from other screens.
+  // รีเฟรชสเตตัส/เหรียญเมื่อกลับมาจากหน้าอื่น
   useFocusEffect(
     useCallback(() => {
       let isActive = true;
       const refreshFromStorage = async () => {
         const saved = await loadPetStorage();
-        if (!isActive || !saved) return;
+        if (!isActive) return;
 
         const nextCoin = Number(saved.coinBalance);
         if (Number.isFinite(nextCoin)) {
@@ -192,6 +196,11 @@ export default function HomeScreen({ navigation }) {
         if (saved.petStats) {
           setPetStats(normalizePetStats(saved.petStats));
         }
+        setVibrationEnabled(saved.settings?.vibrationEnabled ?? true);
+
+        const currentStreak = await getFocusStreak();
+        if (!isActive) return;
+        setStreak(currentStreak);
       };
       refreshFromStorage();
       return () => {
@@ -200,7 +209,7 @@ export default function HomeScreen({ navigation }) {
     }, [])
   );
 
-  // Persist home-related values while this screen is focused.
+  // บันทึกค่าที่เกี่ยวกับหน้า Home ขณะหน้านี้ถูกโฟกัส
   useEffect(() => {
     if (!hasHydratedStorageRef.current) return;
     if (!isHomeFocused) return;
@@ -215,7 +224,7 @@ export default function HomeScreen({ navigation }) {
     });
   }, [minutes, deepFocus, focusSeconds, coinBalance, petStats, isHomeFocused]);
 
-  // Focus timer tick: countdown, rewards, and stat updates.
+  // ทุกวินาทีระหว่างโฟกัส: นับถอยหลัง ให้รางวัล และอัปเดตสเตตัส
   useEffect(() => {
     if (!isRunning) return;
 
@@ -251,12 +260,56 @@ export default function HomeScreen({ navigation }) {
     return () => clearInterval(id);
   }, [isRunning]);
 
-  // Mirror `isRunning` in ref for AppState callbacks.
+  // เก็บค่า `isRunning` ลง ref เพื่อใช้งานใน callback ของ AppState
   useEffect(() => {
     isRunningRef.current = isRunning;
   }, [isRunning]);
 
-  // Leaving app during focus: stop session and apply happiness penalty.
+  useEffect(() => {
+    deepFocusRef.current = deepFocus;
+  }, [deepFocus]);
+
+  // ตัวจับเวลาคูลดาวน์เมื่อ Deep Focus ถูกขัดจังหวะ
+  useEffect(() => {
+    if (!deepFocusCooldownUntil) {
+      setCooldownLeftSeconds(0);
+      return;
+    }
+    const updateCooldown = () => {
+      const left = Math.max(0, Math.ceil((deepFocusCooldownUntil - Date.now()) / 1000));
+      setCooldownLeftSeconds(left);
+      if (left === 0) {
+        setDeepFocusCooldownUntil(0);
+      }
+    };
+    updateCooldown();
+    const id = setInterval(updateCooldown, 1000);
+    return () => clearInterval(id);
+  }, [deepFocusCooldownUntil]);
+
+  // โหมด Deep Focus จะกันหน้าจอดับระหว่างช่วงโฟกัสที่กำลังทำงาน
+  useEffect(() => {
+    let active = true;
+    const syncKeepAwake = async () => {
+      try {
+        if (deepFocus && isRunning) {
+          await activateKeepAwakeAsync(DEEP_FOCUS_KEEP_AWAKE_TAG);
+        } else {
+          await deactivateKeepAwake(DEEP_FOCUS_KEEP_AWAKE_TAG);
+        }
+      } catch {
+        // ไม่ต้องทำอะไรเพิ่ม
+      }
+    };
+    syncKeepAwake();
+    return () => {
+      if (!active) return;
+      active = false;
+      deactivateKeepAwake(DEEP_FOCUS_KEEP_AWAKE_TAG).catch(() => {});
+    };
+  }, [deepFocus, isRunning]);
+
+  // หากออกจากแอประหว่างโฟกัส: หยุด session และหักค่าความสุข
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (nextAppState) => {
       const prevAppState = appStateRef.current;
@@ -268,10 +321,18 @@ export default function HomeScreen({ navigation }) {
       setIsRunning(false);
       setWasFinished(false);
       setSessionFocusSeconds(0);
+      const isDeepFocusActive = deepFocusRef.current;
+      const penalty = isDeepFocusActive
+        ? HAPPINESS_PENALTY_WHEN_BREAKING_DEEP_FOCUS
+        : HAPPINESS_PENALTY_WHEN_LEAVING_APP;
       setPetStats((prev) => ({
         ...prev,
-        happiness: clampPercent(prev.happiness - HAPPINESS_PENALTY_WHEN_LEAVING_APP),
+        happiness: clampPercent(prev.happiness - penalty),
       }));
+      if (isDeepFocusActive) {
+        setDeepFocusCooldownUntil(Date.now() + DEEP_FOCUS_BREAK_COOLDOWN_SECONDS * 1000);
+        Alert.alert('', 'Deep Focus failed because you left the app.');
+      }
     });
 
     return () => {
@@ -279,14 +340,16 @@ export default function HomeScreen({ navigation }) {
     };
   }, []);
 
-  // Session finish behavior (vibration + summary modal).
+  // พฤติกรรมเมื่อจบ session (สั่น + แสดงสรุปผล)
   useEffect(() => {
     if (!isRunning || remainingSeconds > 0) return;
 
     setIsRunning(false);
     if (wasFinished) {
       setWasFinished(false);
-      Vibration.vibrate([0, 350, 180, 350]);
+      if (vibrationEnabled) {
+        Vibration.vibrate([0, 350, 180, 350]);
+      }
 
       const earnedCoins = Math.floor(sessionFocusSeconds * COINS_PER_SECOND);
       const happinessGain = sessionFocusSeconds * HAPPINESS_GAIN_PER_SECOND;
@@ -297,11 +360,18 @@ export default function HomeScreen({ navigation }) {
         duration: formatDuration(sessionFocusSeconds),
       });
       setShowSummary(true);
+
+      recordStats({ focusSeconds: sessionFocusSeconds, coinsEarned: earnedCoins }).then(() =>
+        getFocusStreak().then(setStreak)
+      );
+      bumpQuestMetric('focusSeconds', sessionFocusSeconds);
+      bumpQuestMetric('coinsEarned', earnedCoins);
+
       setSessionFocusSeconds(0);
     }
-  }, [isRunning, remainingSeconds, sessionFocusSeconds, wasFinished]);
+  }, [isRunning, remainingSeconds, sessionFocusSeconds, vibrationEnabled, wasFinished]);
 
-  // Separate hunger drain tick while focusing.
+  // ลดค่า hunger ตามรอบเวลาแยกต่างหากระหว่างโฟกัส
   useEffect(() => {
     if (!isRunning) return;
 
@@ -315,7 +385,7 @@ export default function HomeScreen({ navigation }) {
     return () => clearInterval(statTick);
   }, [isRunning]);
 
-  // Recover sleep gradually while not focusing.
+  // ฟื้นค่า sleep ทีละน้อยเมื่อไม่ได้โฟกัส
   useEffect(() => {
     if (isRunning) return;
 
@@ -329,7 +399,7 @@ export default function HomeScreen({ navigation }) {
     return () => clearInterval(recoverId);
   }, [isRunning]);
 
-  // One-time warning when hunger hits zero.
+  // เตือนครั้งเดียวเมื่อ hunger ลดถึงศูนย์
   useEffect(() => {
     if (petStats.hunger > 0) {
       hasHandledStarvingRef.current = false;
@@ -342,7 +412,27 @@ export default function HomeScreen({ navigation }) {
     Alert.alert('', 'Your pet is starving! Feed it before focusing again.');
   }, [petStats.hunger]);
 
-  // ===== Derived view values =====
+  // ตั้งเวลา/ยกเลิกการแจ้งเตือนความหิวตามสถานะปัจจุบัน
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const state = await readState();
+      if (cancelled) return;
+      const notifOn = state.settings?.notificationsEnabled;
+      if (!notifOn) return;
+
+      if (petStats.hunger < 30) {
+        scheduleHungerReminder(30 * 60);
+      } else if (petStats.hunger > 60) {
+        cancelHungerReminder();
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [petStats.hunger]);
+
+  // ===== ค่าที่คำนวณเพื่อใช้แสดงผล =====
   const mm = isRunning
     ? formatTwoDigits(Math.floor(remainingSeconds / 60))
     : formatTwoDigits(Math.round(minutes));
@@ -352,30 +442,43 @@ export default function HomeScreen({ navigation }) {
   const haPercent = petStats.happiness;
   const slPercent = petStats.sleep;
   const coins = coinBalance;
-  const whiteDogTop = screenHeight * 0.25;
+  const baseScale = Math.min(
+    screenWidth / RESPONSIVE_BASE_WIDTH,
+    screenHeight / RESPONSIVE_BASE_HEIGHT
+  );
+  const simulatorReferenceScale = Math.min(
+    SIMULATOR_REFERENCE_WIDTH / RESPONSIVE_BASE_WIDTH,
+    SIMULATOR_REFERENCE_HEIGHT / RESPONSIVE_BASE_HEIGHT
+  );
+  // สเกลที่ normalize แล้วช่วยให้ 430x932 ได้ layout ตามที่อนุมัติไว้
+  const uiScale = Math.min(1.35, Math.max(0.9, baseScale / simulatorReferenceScale));
+  const isScaledDisplay = true;
+  const quickMenuTop = 140 * uiScale;
+  const focusButtonLabel = isRunning
+    ? 'Stop'
+    : cooldownLeftSeconds > 0
+      ? `Cooldown ${formatDuration(cooldownLeftSeconds)}`
+      : 'Focus';
+  const focusButtonFontSize = focusButtonLabel.length > 8 ? 24 : 38;
   const dogMood = getDogMood({ hunger: enPercent, happiness: haPercent, sleep: slPercent });
-  const dogMoodImage =
-    dogMood === 'veryHappy' || dogMood === 'happy'
-      ? WhiteDogHappy
-      : dogMood === 'hungry' || dogMood === 'starving'
-        ? WhiteDogHungry
-        : dogMood === 'sad' || dogMood === 'sleepy' || dogMood === 'stressed' || dogMood === 'exhausted'
-          ? WhiteDogSad
-          : WhiteDogNormal;
-  const renderEnergyBar = (label, percent) => {
+  const dogMoodImage = DOG_MOOD_IMAGES[dogMood] ?? WhiteDogNormal;
+  const renderEnergyBar = (statName, percent) => {
     let iconSource;
-    if (label === 'Ha') iconSource = Happy;
-    else if (label === 'En') iconSource = Pizza;
-    else if (label === 'SL') iconSource = Sleep;
+    if (statName === 'Happiness') iconSource = Happy;
+    else if (statName === 'Hunger') iconSource = Pizza;
+    else if (statName === 'Sleep') iconSource = Sleep;
 
     return (
       <>
         {iconSource ? (
-          <Image source={iconSource} style={styles.statIcon} />
+          <Image
+            source={iconSource}
+            style={[styles.statIcon, isScaledDisplay && { width: 30 * uiScale, height: 30 * uiScale }]}
+          />
         ) : (
-          <Text style={styles.energyIcon}>{label}</Text>
+          <Text style={styles.energyIcon}>{statName}</Text>
         )}
-        <View style={styles.energyTrack}>
+        <View style={[styles.energyTrack, isScaledDisplay && { height: 14 * uiScale }]}>
           <View
             style={[
               styles.energyFill,
@@ -387,12 +490,17 @@ export default function HomeScreen({ navigation }) {
     );
   };
 
-  // ===== User actions =====
+  // ===== การกระทำจากผู้ใช้ =====
   const onFocusPress = () => {
     if (isRunning) {
       setWasFinished(false);
       setIsRunning(false);
       setSessionFocusSeconds(0);
+      return;
+    }
+
+    if (cooldownLeftSeconds > 0) {
+      Alert.alert('', `Deep Focus cooldown: ${formatDuration(cooldownLeftSeconds)}`);
       return;
     }
 
@@ -403,7 +511,7 @@ export default function HomeScreen({ navigation }) {
     setIsRunning(true);
   };
 
-  // ===== Loading guard =====
+  // ===== เงื่อนไขรอโหลด =====
   if (!fontsLoaded) {
     return (
       <View style={styles.loading}>
@@ -420,69 +528,128 @@ export default function HomeScreen({ navigation }) {
       </View>
       <View style={styles.petbaseContainer}>
         <Image source={Petbase} style={styles.petbase} />
-      </View>
-      <View style={[styles.whiteDogContainer, { top: whiteDogTop }]}>
-        <Image source={dogMoodImage} style={styles.whiteDog} />
+        <View style={styles.whiteDogContainer}>
+          <Image
+            source={dogMoodImage}
+            style={[styles.whiteDog, isScaledDisplay && { width: 250 * uiScale, height: 250 * uiScale }]}
+          />
+        </View>
       </View>
 
 
       <View style={styles.main}>
-        <View style={styles.headerRow}>
-          <View style={styles.energyPanel}>
+        <View style={[styles.headerRow, isScaledDisplay && { top: 54 * uiScale, left: 28 * uiScale, right: 28 * uiScale }]}>
+          <View style={[styles.energyPanel, isScaledDisplay && { width: 190 * uiScale }]}>
             <View style={styles.energyRow}>
-              {renderEnergyBar('En', enPercent)}
+              {renderEnergyBar('Hunger', enPercent)}
             </View>
 
 
             <View style={styles.energyDoubleRow}>
               <View style={styles.energyCell}>
-                {renderEnergyBar('Ha', haPercent)}
+                {renderEnergyBar('Happiness', haPercent)}
               </View>
 
 
               <View style={styles.energyCell}>
-                {renderEnergyBar('SL', slPercent)}
+                {renderEnergyBar('Sleep', slPercent)}
               </View>
             </View>
           </View>
         </View>
 
-        <View style={styles.shopArea}>
-          <View style={styles.coinBadge}>
-            <Text style={styles.coinText}>{coins}</Text>
-            <Image source={Gold} style={styles.coinIcon} />
+        <View style={[styles.shopArea, isScaledDisplay && { top: 54 * uiScale, right: 28 * uiScale, gap: 8 * uiScale }]}>
+          {streak > 0 ? (
+            <View style={[styles.streakBadge, isScaledDisplay && { minWidth: 82 * uiScale, height: 30 * uiScale }]}>
+              <Text style={[styles.streakText, isScaledDisplay && { fontSize: 16 * uiScale }]}>
+                🔥 {streak}
+              </Text>
+            </View>
+          ) : null}
+          <View style={[styles.coinBadge, isScaledDisplay && { minWidth: 82 * uiScale, height: 34 * uiScale }]}>
+            <Text style={[styles.coinText, isScaledDisplay && { fontSize: 24 * uiScale, lineHeight: 26 * uiScale }]}>
+              {coins}
+            </Text>
+            <Image
+              source={Gold}
+              style={[styles.coinIcon, isScaledDisplay && { width: 30 * uiScale, height: 30 * uiScale }]}
+            />
           </View>
           <Pressable
             style={({ pressed }) => [
               styles.shopNavButton,
+              isScaledDisplay && { paddingVertical: 5 * uiScale, paddingHorizontal: 17 * uiScale },
               isRunning && styles.navButtonDisabled,
               pressed && !isRunning && styles.navButtonPressed,
             ]}
             disabled={isRunning}
             onPress={() => navigation.navigate('Shop')}
           >
-            <Image source={Shop} style={styles.shopIcon} />
+            <Image source={Shop} style={[styles.shopIcon, isScaledDisplay && { width: 35 * uiScale, height: 40 * uiScale }]} />
           </Pressable>
           <Pressable
             style={({ pressed }) => [
               styles.catalogNavButton,
+              isScaledDisplay && { paddingVertical: 5 * uiScale, paddingHorizontal: 17 * uiScale },
               isRunning && styles.navButtonDisabled,
               pressed && !isRunning && styles.navButtonPressed,
             ]}
             disabled={isRunning}
             onPress={() => navigation.navigate('Catalog', { from: 'Home' })}
           >
-            <Image source={Catalog} style={styles.catalogIcon} />
+            <Image
+              source={Catalog}
+              style={[styles.catalogIcon, isScaledDisplay && { width: 35 * uiScale, height: 40 * uiScale }]}
+            />
+          </Pressable>
+        </View>
+
+        <View
+          style={[styles.quickMenu, { top: quickMenuTop }, isScaledDisplay && { left: 28 * uiScale, gap: 6 * uiScale }]}
+          pointerEvents={isRunning ? 'none' : 'auto'}
+        >
+          <Pressable
+            style={[
+              styles.quickBtn,
+              isScaledDisplay && { minWidth: 98 * uiScale, paddingHorizontal: 12 * uiScale, paddingVertical: 6 * uiScale },
+              isRunning && styles.quickBtnDisabled,
+            ]}
+            disabled={isRunning}
+            onPress={() => navigation.navigate('Quests')}
+          >
+            <Text style={[styles.quickBtnText, isScaledDisplay && { fontSize: 14 * uiScale }]}>Quests</Text>
+          </Pressable>
+          <Pressable
+            style={[
+              styles.quickBtn,
+              isScaledDisplay && { minWidth: 98 * uiScale, paddingHorizontal: 12 * uiScale, paddingVertical: 6 * uiScale },
+              isRunning && styles.quickBtnDisabled,
+            ]}
+            disabled={isRunning}
+            onPress={() => navigation.navigate('History')}
+          >
+            <Text style={[styles.quickBtnText, isScaledDisplay && { fontSize: 14 * uiScale }]}>History</Text>
+          </Pressable>
+          <Pressable
+            style={[
+              styles.quickBtn,
+              isScaledDisplay && { minWidth: 98 * uiScale, paddingHorizontal: 12 * uiScale, paddingVertical: 6 * uiScale },
+              isRunning && styles.quickBtnDisabled,
+            ]}
+            disabled={isRunning}
+            onPress={() => navigation.navigate('Settings')}
+          >
+            <Text style={[styles.quickBtnText, isScaledDisplay && { fontSize: 14 * uiScale }]}>Settings</Text>
           </Pressable>
         </View>
 
 
         <View style={styles.timerRow}>
-          <View style={styles.timerBox}>
-            <Text style={styles.timerText}>{mm}</Text>
+          <View style={[styles.timerBox, isScaledDisplay && { width: 90 * uiScale, height: 90 * uiScale }]}>
+            <Text style={[styles.timerText, isScaledDisplay && { fontSize: 60 * uiScale }]}>{mm}</Text>
           </View>
-          <View style={styles.timerBox}>
-            <Text style={styles.timerText}>{ss}</Text>
+          <View style={[styles.timerBox, isScaledDisplay && { width: 90 * uiScale, height: 90 * uiScale }]}>
+            <Text style={[styles.timerText, isScaledDisplay && { fontSize: 60 * uiScale }]}>{ss}</Text>
           </View>
         </View>
 
@@ -503,7 +670,7 @@ export default function HomeScreen({ navigation }) {
         </View>
 
         <View style={styles.toggleRow}>
-          <Text style={styles.toggleLabel}>Deep Focus</Text>
+          <Text style={[styles.toggleLabel, isScaledDisplay && { fontSize: 22 * uiScale }]}>Deep Focus</Text>
           <Switch
             value={deepFocus}
             onValueChange={setDeepFocus}
@@ -516,8 +683,24 @@ export default function HomeScreen({ navigation }) {
       </View>
 
       <View style={styles.footer}>
-        <Pressable style={({ pressed }) => [styles.button, pressed && styles.buttonPressed]} onPress={onFocusPress}>
-          <Text style={styles.buttonText}>{isRunning ? 'Stop' : 'Focus'}</Text>
+        <Pressable
+          style={({ pressed }) => [
+            styles.button,
+            isScaledDisplay && {
+              minWidth: 170 * uiScale,
+              maxWidth: 260 * uiScale,
+              paddingVertical: 5 * uiScale,
+              paddingHorizontal: 28 * uiScale,
+            },
+            cooldownLeftSeconds > 0 && !isRunning && styles.buttonDisabled,
+            pressed && styles.buttonPressed,
+          ]}
+          disabled={cooldownLeftSeconds > 0 && !isRunning}
+          onPress={onFocusPress}
+        >
+          <Text numberOfLines={1} style={[styles.buttonText, isScaledDisplay && { fontSize: focusButtonFontSize * uiScale }]}>
+            {focusButtonLabel}
+          </Text>
         </Pressable>
       </View>
 
@@ -526,7 +709,7 @@ export default function HomeScreen({ navigation }) {
           <View style={styles.modalCard}>
             <Text style={styles.modalTitle}>Focus Complete!</Text>
             <View style={styles.modalDogBox}>
-              <Image source={WhiteDogHappy} style={styles.modalDog} />
+              <Image source={WhiteDogVeryHappy} style={styles.modalDog} />
             </View>
             <Text style={styles.modalDuration}>Time: {summaryData.duration}</Text>
 
@@ -606,8 +789,10 @@ const styles = StyleSheet.create({
     position: 'absolute',
     left: 0,
     right: 0,
+    bottom: '22%',
     alignItems: 'center',
     zIndex: 2,
+    pointerEvents: 'none',
   },
   whiteDog: {
     width: 250,
@@ -677,6 +862,20 @@ const styles = StyleSheet.create({
     right: 28,
     alignItems: 'center',
     gap: 8,
+  },
+  streakBadge: {
+    minWidth: 82,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: '#FFE1A6',
+    paddingHorizontal: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  streakText: {
+    fontFamily: 'Jua_400Regular',
+    color: '#8A4B00',
+    fontSize: 16,
   },
   coinBadge: {
     minWidth: 82,
@@ -777,9 +976,33 @@ const styles = StyleSheet.create({
     paddingBottom: 40,
     alignItems: 'center',
   },
+  quickMenu: {
+    position: 'absolute',
+    top: 140,
+    left: 20,
+    alignItems: 'flex-start',
+    gap: 6,
+    zIndex: 1,
+  },
+  quickBtn: {
+    backgroundColor: 'rgba(255,255,255,0.85)',
+    minWidth: 98,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 9999,
+    alignItems: 'center',
+  },
+  quickBtnDisabled: {
+    opacity: 0.5,
+  },
+  quickBtnText: {
+    fontFamily: 'Jua_400Regular',
+    color: '#2B2B2B',
+    fontSize: 14,
+  },
   button: {
     width: '100%',
-    maxWidth: 150,
+    maxWidth: 170,
     paddingVertical: 5,
     paddingHorizontal: 28,
     backgroundColor: '#DFFFD6',
@@ -790,10 +1013,14 @@ const styles = StyleSheet.create({
   buttonPressed: {
     opacity: 0.88,
   },
+  buttonDisabled: {
+    opacity: 0.6,
+  },
   buttonText: {
     fontFamily: 'Jua_400Regular',
     color: 'black',
     fontSize: 38,
+    textAlign: 'center',
   },
   modalOverlay: {
     flex: 1,
